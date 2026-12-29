@@ -4,19 +4,40 @@ import json
 import sqlite3
 import asyncio
 import secrets
+
 from pathlib import Path
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
+from fastapi.responses import (
+    HTMLResponse,
+    JSONResponse,
+    FileResponse,
+    Response,
+    PlainTextResponse
+)
 
+
+# -----------------------------
+# SETTINGS
+# -----------------------------
 
 base_dir = Path(__file__).resolve().parent
-db_path = os.environ.get("DATABASE_PATH", str(base_dir / "world_play.db"))
+
+db_path = os.environ.get(
+    "DATABASE_PATH",
+    str(base_dir / "world_play.db")
+)
+
+google_file = "google3936e98bb9e12678.html"
 
 rooms = {}
 rooms_lock = asyncio.Lock()
 
+
+# -----------------------------
+# DATABASE
+# -----------------------------
 
 def init_db():
     with sqlite3.connect(db_path) as db:
@@ -55,21 +76,29 @@ def get_scores():
     ]
 
 
+# -----------------------------
+# GAME
+# -----------------------------
+
 def new_room():
     return {
         "board": [""] * 9,
         "turn": "X",
-        "players": {},
-        "connections": {},
-        "finished": False
+        "finished": False,
+        "connections": {}
     }
 
 
 def check_winner(board):
     lines = [
-        (0, 1, 2), (3, 4, 5), (6, 7, 8),
-        (0, 3, 6), (1, 4, 7), (2, 5, 8),
-        (0, 4, 8), (2, 4, 6)
+        (0, 1, 2),
+        (3, 4, 5),
+        (6, 7, 8),
+        (0, 3, 6),
+        (1, 4, 7),
+        (2, 5, 8),
+        (0, 4, 8),
+        (2, 4, 6)
     ]
 
     for a, b, c in lines:
@@ -82,24 +111,57 @@ def check_winner(board):
     return None
 
 
-async def send_room(room_code, data):
+async def send_state(room_code, winner=None):
     room = rooms.get(room_code)
 
     if not room:
         return
 
-    message = json.dumps(data)
     disconnected = []
 
-    for connection in list(room["connections"]):
+    for connection, info in list(room["connections"].items()):
         try:
-            await connection.send_text(message)
+            await connection.send_text(json.dumps({
+                "type": "state",
+                "board": room["board"],
+                "turn": room["turn"],
+                "winner": winner,
+                "symbol": info["symbol"]
+            }))
         except Exception:
             disconnected.append(connection)
 
     for connection in disconnected:
         room["connections"].pop(connection, None)
 
+
+async def send_chat(room_code, player, message):
+    room = rooms.get(room_code)
+
+    if not room:
+        return
+
+    data = json.dumps({
+        "type": "chat",
+        "player": player,
+        "message": message
+    })
+
+    disconnected = []
+
+    for connection in list(room["connections"]):
+        try:
+            await connection.send_text(data)
+        except Exception:
+            disconnected.append(connection)
+
+    for connection in disconnected:
+        room["connections"].pop(connection, None)
+
+
+# -----------------------------
+# START APP
+# -----------------------------
 
 @asynccontextmanager
 async def lifespan(app):
@@ -113,15 +175,24 @@ app = FastAPI(
 )
 
 
+# -----------------------------
+# WEBSITE PAGE
+# -----------------------------
+
 HTML = r"""
 <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="description" content="WORLD PLAY - Play free online games and compete with players around the world.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+
+<title>WORLD PLAY - Free Online Games</title>
+
+<meta name="description"
+content="Play free online games, compete with players around the world and collect points on WORLD PLAY.">
+
+<meta name="robots" content="index, follow">
 <meta name="theme-color" content="#10172a">
-<title>WORLD PLAY - Global Games</title>
 
 <style>
 * {
@@ -137,14 +208,14 @@ body {
 }
 
 header {
-    padding: 25px 10px;
     background: #182440;
+    padding: 28px 12px;
 }
 
 header h1 {
     color: #43d9ff;
+    font-size: 36px;
     margin: 5px;
-    font-size: 34px;
 }
 
 header p {
@@ -152,8 +223,8 @@ header p {
 }
 
 main {
-    width: 95%;
-    max-width: 700px;
+    width: 94%;
+    max-width: 720px;
     margin: 25px auto;
 }
 
@@ -216,13 +287,14 @@ button:hover {
 }
 
 #chat {
-    height: 130px;
+    height: 140px;
     overflow-y: auto;
     background: #10172a;
     padding: 10px;
     text-align: left;
     border-radius: 8px;
     margin: 10px 0;
+    overflow-wrap: anywhere;
 }
 
 #scores {
@@ -233,6 +305,20 @@ button:hover {
 footer {
     padding: 25px;
     color: #aab8cf;
+}
+
+@media (max-width: 480px) {
+    header h1 {
+        font-size: 29px;
+    }
+
+    .panel {
+        padding: 14px;
+    }
+
+    input, button {
+        max-width: 100%;
+    }
 }
 </style>
 </head>
@@ -286,6 +372,7 @@ footer {
 
 <section class="panel">
     <h2>Game Chat</h2>
+
     <div id="chat"></div>
 
     <input id="message" maxlength="300"
@@ -296,7 +383,9 @@ footer {
 
 <section class="panel">
     <h2>Global Leaderboard</h2>
+
     <div id="scores">Loading scores...</div>
+
     <button onclick="loadScores()">Refresh scores</button>
 </section>
 
@@ -309,7 +398,6 @@ footer {
 <script>
 let socket = null;
 let mySymbol = "";
-let currentRoom = "";
 let gameBoard = ["", "", "", "", "", "", "", "", ""];
 
 const statusText = document.getElementById("status");
@@ -349,7 +437,7 @@ function connectRoom(code) {
         socket.close();
     }
 
-    currentRoom = code;
+    mySymbol = "";
 
     const protocol = location.protocol === "https:"
         ? "wss:" : "ws:";
@@ -381,11 +469,16 @@ function connectRoom(code) {
             } else if (data.winner) {
                 statusText.textContent =
                     "Player " + data.winner + " wins!";
+            } else if (!mySymbol) {
+                statusText.textContent =
+                    "This room already has two players.";
             } else {
                 statusText.textContent =
                     "You are " + mySymbol +
                     " | Turn: " + data.turn;
             }
+
+            loadScores();
         }
 
         if (data.type === "chat") {
@@ -483,12 +576,14 @@ async function loadScores() {
 
         data.forEach(function(item, index) {
             const line = document.createElement("div");
+
             line.textContent =
                 (index + 1) + ". " + item.player +
                 " - " + item.points + " points";
 
             box.appendChild(line);
         });
+
     } catch (error) {
         box.textContent = "Could not load scores.";
     }
@@ -503,14 +598,30 @@ loadScores();
 """
 
 
+# -----------------------------
+# WEBSITE ROUTES
+# -----------------------------
+
 @app.get("/", response_class=HTMLResponse)
 async def home():
     return HTML
 
 
+@app.get("/health")
+async def health():
+    return {
+        "status": "ok",
+        "site": "WORLD PLAY"
+    }
+
+
+# -----------------------------
+# GOOGLE VERIFICATION
+# -----------------------------
+
 @app.get("/google3936e98bb9e12678.html")
 async def google_verification():
-    file_path = base_dir / "google3936e98bb9e12678.html"
+    file_path = base_dir / google_file
 
     if not file_path.exists():
         return JSONResponse(
@@ -521,15 +632,52 @@ async def google_verification():
     return FileResponse(file_path)
 
 
-@app.get("/health")
-async def health():
-    return {"status": "ok", "site": "WORLD PLAY"}
+# -----------------------------
+# SITEMAP
+# -----------------------------
 
+@app.get("/sitemap.xml")
+async def sitemap():
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+    <url>
+        <loc>https://world-play.onrender.com/</loc>
+    </url>
+</urlset>"""
+
+    return Response(
+        content=xml,
+        media_type="application/xml"
+    )
+
+
+# -----------------------------
+# ROBOTS
+# -----------------------------
+
+@app.get("/robots.txt")
+async def robots():
+    content = """User-agent: *
+Allow: /
+
+Sitemap: https://world-play.onrender.com/sitemap.xml
+"""
+
+    return PlainTextResponse(content)
+
+
+# -----------------------------
+# SCORE API
+# -----------------------------
 
 @app.get("/api/scores")
 async def scores():
     return get_scores()
 
+
+# -----------------------------
+# ROOM LIST
+# -----------------------------
 
 @app.get("/api/rooms")
 async def list_rooms():
@@ -539,22 +687,36 @@ async def list_rooms():
         }
 
 
+# -----------------------------
+# MULTIPLAYER WEBSOCKET
+# -----------------------------
+
 @app.websocket("/ws/{room_code}")
 async def game_socket(websocket: WebSocket, room_code: str):
+
     await websocket.accept()
 
     room_code = room_code.upper()
     player = "Guest"
-    symbol = ""
 
     async with rooms_lock:
+
         if room_code not in rooms:
             rooms[room_code] = new_room()
 
         room = rooms[room_code]
 
-        if len(room["players"]) < 2:
-            symbol = "X" if "X" not in room["players"].values() else "O"
+        used_symbols = [
+            info["symbol"]
+            for info in room["connections"].values()
+        ]
+
+        if "X" not in used_symbols:
+            symbol = "X"
+        elif "O" not in used_symbols:
+            symbol = "O"
+        else:
+            symbol = ""
 
         room["connections"][websocket] = {
             "player": player,
@@ -562,7 +724,9 @@ async def game_socket(websocket: WebSocket, room_code: str):
         }
 
     try:
+
         while True:
+
             raw = await websocket.receive_text()
 
             try:
@@ -572,117 +736,138 @@ async def game_socket(websocket: WebSocket, room_code: str):
 
             message_type = data.get("type")
 
+            # JOIN ROOM
+
             if message_type == "join":
-                player = str(data.get("player", "Guest"))[:20]
-                player = player.strip() or "Guest"
+
+                player = str(
+                    data.get("player", "Guest")
+                )[:20].strip() or "Guest"
 
                 async with rooms_lock:
-                    room = rooms[room_code]
-                    room["connections"][websocket]["player"] = player
+                    room = rooms.get(room_code)
 
-                    if symbol:
-                        room["players"][player] = symbol
+                    if not room:
+                        continue
+
+                    room["connections"][websocket]["player"] = player
 
                 await websocket.send_text(json.dumps({
                     "type": "info",
                     "message": "Welcome " + player
                 }))
 
-                await send_room(room_code, {
-                    "type": "state",
-                    "board": rooms[room_code]["board"],
-                    "turn": rooms[room_code]["turn"],
-                    "symbol": symbol,
-                    "winner": None
-                })
+                await send_state(room_code)
+
+            # MAKE A MOVE
 
             elif message_type == "move":
+
                 index = data.get("index")
 
-                if not isinstance(index, int) or not 0 <= index <= 8:
+                if not isinstance(index, int):
                     continue
 
-                room = rooms.get(room_code)
-
-                if not room or not symbol:
+                if not 0 <= index <= 8:
                     continue
 
-                if room["finished"]:
-                    continue
+                winner = None
+                winner_name = None
 
-                if room["turn"] != symbol:
-                    continue
+                async with rooms_lock:
 
-                if room["board"][index]:
-                    continue
+                    room = rooms.get(room_code)
 
-                room["board"][index] = symbol
-                winner = check_winner(room["board"])
+                    if not room:
+                        continue
 
-                if winner:
-                    room["finished"] = True
+                    info = room["connections"].get(websocket)
 
-                    if winner != "draw":
-                        winner_name = next(
-                            (
-                                name for name, player_symbol
-                                in room["players"].items()
-                                if player_symbol == winner
-                            ),
-                            "Player"
+                    if not info or not info["symbol"]:
+                        continue
+
+                    symbol = info["symbol"]
+
+                    if room["finished"]:
+                        continue
+
+                    if room["turn"] != symbol:
+                        continue
+
+                    if room["board"][index]:
+                        continue
+
+                    room["board"][index] = symbol
+
+                    winner = check_winner(room["board"])
+
+                    if winner:
+                        room["finished"] = True
+
+                        if winner != "draw":
+                            for connection_info in room["connections"].values():
+                                if connection_info["symbol"] == winner:
+                                    winner_name = connection_info["player"]
+                                    break
+
+                    else:
+                        room["turn"] = (
+                            "O" if symbol == "X" else "X"
                         )
-                        add_points(winner_name, 10)
 
-                else:
-                    room["turn"] = "O" if symbol == "X" else "X"
+                if winner and winner != "draw" and winner_name:
+                    add_points(winner_name, 10)
 
-                await send_room(room_code, {
-                    "type": "state",
-                    "board": room["board"],
-                    "turn": room["turn"],
-                    "winner": winner,
-                    "symbol": ""
-                })
+                await send_state(room_code, winner)
+
+            # RESET GAME
 
             elif message_type == "reset":
-                room = rooms.get(room_code)
 
-                if room and symbol:
+                async with rooms_lock:
+
+                    room = rooms.get(room_code)
+
+                    if not room:
+                        continue
+
+                    info = room["connections"].get(websocket)
+
+                    if not info or not info["symbol"]:
+                        continue
+
                     room["board"] = [""] * 9
                     room["turn"] = "X"
                     room["finished"] = False
 
-                    await send_room(room_code, {
-                        "type": "state",
-                        "board": room["board"],
-                        "turn": "X",
-                        "winner": None,
-                        "symbol": ""
-                    })
+                await send_state(room_code)
+
+            # CHAT
 
             elif message_type == "chat":
-                text = str(data.get("message", ""))[:300].strip()
 
-                if text:
-                    await send_room(room_code, {
-                        "type": "chat",
-                        "player": player,
-                        "message": text
-                    })
+                message = str(
+                    data.get("message", "")
+                )[:300].strip()
+
+                if message:
+                    await send_chat(
+                        room_code,
+                        player,
+                        message
+                    )
 
     except WebSocketDisconnect:
         pass
 
     finally:
+
         async with rooms_lock:
+
             room = rooms.get(room_code)
 
             if room:
                 room["connections"].pop(websocket, None)
-
-                if symbol:
-                    if room["players"].get(player) == symbol:
-                        room["players"].pop(player, None)
 
                 if not room["connections"]:
                     rooms.pop(room_code, None)
